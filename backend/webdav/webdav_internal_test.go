@@ -23,6 +23,7 @@ import (
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	xwebdav "golang.org/x/net/webdav"
 )
 
 func TestChunkedUploadRetriesOnlyFailedChunk(t *testing.T) {
@@ -613,6 +614,45 @@ func TestNextcloudPublicShareHeader(t *testing.T) {
 			require.NoError(t, err)
 			_, _ = f.List(context.Background(), "")
 			assert.Equal(t, test.want, got.Load().(string))
+		})
+	}
+}
+
+func TestCopyMoveDoesNotReplaceDirectory(t *testing.T) {
+	ctx := context.Background()
+	for _, method := range []string{"Copy", "Move"} {
+		t.Run(method, func(t *testing.T) {
+			ts := httptest.NewServer(&xwebdav.Handler{
+				FileSystem: xwebdav.NewMemFS(),
+				LockSystem: xwebdav.NewMemLS(),
+			})
+			defer ts.Close()
+			f, err := webdav.NewFs(ctx, "TestWebDAV", "", configmap.Simple{"type": "webdav", "url": ts.URL})
+			require.NoError(t, err)
+			put := func(remote, contents string) fs.Object {
+				info := object.NewStaticObjectInfo(remote, time.Now(), int64(len(contents)), true, nil, nil)
+				o, err := f.Put(ctx, strings.NewReader(contents), info)
+				require.NoError(t, err)
+				return o
+			}
+			copyOrMove := f.Features().Copy
+			if method == "Move" {
+				copyOrMove = f.Features().Move
+			}
+
+			require.NoError(t, f.Mkdir(ctx, "docs"))
+			put("docs/one", "one")
+			_, err = copyOrMove(ctx, put("src", "new"), "docs")
+			assert.ErrorIs(t, err, fs.ErrorIsDir)
+			_, err = f.NewObject(ctx, "docs/one")
+			assert.NoError(t, err)
+
+			put("file", "older")
+			for _, remote := range []string{"file", "does-not-exist"} {
+				o, err := copyOrMove(ctx, put("src", "new"), remote)
+				require.NoError(t, err)
+				assert.Equal(t, int64(3), o.Size())
+			}
 		})
 	}
 }

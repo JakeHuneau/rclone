@@ -1265,17 +1265,29 @@ func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, metho
 		NoResponse: true,
 		ExtraHeaders: map[string]string{
 			"Destination": destinationURL.String(),
-			"Overwrite":   "T",
+			"Overwrite":   "F",
 		},
 	}
 	if f.useOCMtime {
 		opts.ExtraHeaders["X-OC-Mtime"] = fmt.Sprintf("%d", src.ModTime(ctx).Unix())
 	}
 	// Direct the MOVE/COPY to the source server
-	err = srcFs.pacer.Call(func() (bool, error) {
-		resp, err = srcFs.srv.Call(ctx, &opts)
-		return srcFs.shouldRetry(ctx, resp, err)
-	})
+	call := func() error {
+		return srcFs.pacer.Call(func() (bool, error) {
+			resp, err = srcFs.srv.Call(ctx, &opts)
+			return srcFs.shouldRetry(ctx, resp, err)
+		})
+	}
+	err = call()
+	if apiErr, ok := err.(*api.Error); ok && apiErr.StatusCode == http.StatusPreconditionFailed {
+		// The destination exists. Overwriting a directory would delete everything in it.
+		_, err = f.readMetaDataForPath(ctx, remote)
+		if err != nil && err != fs.ErrorObjectNotFound {
+			return nil, fmt.Errorf("can't overwrite destination: %w", err)
+		}
+		opts.ExtraHeaders["Overwrite"] = "T"
+		err = call()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("copy call failed: %w", err)
 	}
