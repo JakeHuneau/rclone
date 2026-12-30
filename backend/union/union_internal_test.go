@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"path"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
@@ -78,6 +80,37 @@ func (f *Fs) InternalTest(t *testing.T) {
 }
 
 var _ fstests.InternalTester = (*Fs)(nil)
+
+// Check that a union pointing to a file is a complete union of the
+// parent directory, as that is what the fs cache uses it for.
+func TestNewFsFile(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	ctx := context.Background()
+	for _, dir := range []string{"", "sub/dir"} {
+		t.Run(dir, func(t *testing.T) {
+			dirs := MakeTestDirs(t, 2)
+			remote := fmt.Sprintf(":union,upstreams='%s %s':%s", dirs[0], dirs[1], dir)
+			var items []fstest.Item
+			for i, name := range []string{"first.txt", "second.txt"} {
+				upstreamFs, err := fs.NewFs(ctx, path.Join(dirs[i], dir))
+				require.NoError(t, err)
+				contents := random.String(50)
+				item := fstest.NewItem(name, contents, time.Now())
+				_ = fstests.PutTestContents(ctx, t, upstreamFs, &item, contents, true)
+				items = append(items, item)
+			}
+
+			f, err := fs.NewFs(ctx, fspath.JoinRootPath(remote, "second.txt"))
+			require.Equal(t, fs.ErrorIsFile, err)
+			assert.Equal(t, dir, f.Root())
+			fstest.CheckListing(t, f, items)
+			_, err = f.NewObject(ctx, "second.txt")
+			assert.NoError(t, err)
+		})
+	}
+}
 
 // This specifically tests a union of local which can Move but not
 // Copy and :memory: which can Copy but not Move to makes sure that

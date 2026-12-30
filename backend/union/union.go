@@ -9,6 +9,7 @@ import (
 	"io"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -922,38 +923,34 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	root = strings.Trim(root, "/")
 	upstreams := make([]*upstream.Fs, len(opt.Upstreams))
 	errs := Errors(make([]error, len(opt.Upstreams)))
-	multithread(len(opt.Upstreams), func(i int) {
-		u := opt.Upstreams[i]
-		upstreams[i], errs[i] = upstream.New(ctx, u, root, opt)
-	})
-	var usedUpstreams []*upstream.Fs
+	newUpstreams := func() {
+		multithread(len(opt.Upstreams), func(i int) {
+			upstreams[i], errs[i] = upstream.New(ctx, opt.Upstreams[i], root, opt)
+		})
+	}
+	newUpstreams()
 	var fserr error
-	for i, err := range errs {
+	if slices.Contains(errs, fs.ErrorIsFile) {
+		// Point all the upstreams at the parent, not only those which have the file,
+		// as an Fs returned with ErrorIsFile is a complete Fs for the parent
+		fserr = fs.ErrorIsFile
+		root = path.Dir(root)
+		if root == "." {
+			root = ""
+		}
+		newUpstreams()
+	}
+	for _, err := range errs {
 		if err != nil && err != fs.ErrorIsFile {
 			return nil, err
 		}
-		// Only the upstreams returns ErrorIsFile would be used if any
-		if err == fs.ErrorIsFile {
-			usedUpstreams = append(usedUpstreams, upstreams[i])
-			fserr = fs.ErrorIsFile
-		}
-	}
-	if fserr == nil {
-		usedUpstreams = upstreams
 	}
 
 	f := &Fs{
 		name:      name,
 		root:      root,
 		opt:       *opt,
-		upstreams: usedUpstreams,
-	}
-	// Correct root if definitely pointing to a file
-	if fserr == fs.ErrorIsFile {
-		f.root = path.Dir(f.root)
-		if f.root == "." || f.root == "/" {
-			f.root = ""
-		}
+		upstreams: upstreams,
 	}
 	err = upstream.Prepare(f.upstreams)
 	if err != nil {
